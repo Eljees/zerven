@@ -1,0 +1,103 @@
+# `zerven` — Zero-Dependency, Zero-OS (`FROM scratch`) Static & SPA Server
+
+**`zerven`** *(pronounced `ZUR-ven`)* is a single-binary (`CGO_ENABLED=0`), 100% pure Go standard-library HTTP static and Single-Page Application (SPA) server built for **0-CVE `FROM scratch` containers** and fast local CLI workflows.
+
+- **0 Third-Party Dependencies:** `go.mod` has **zero `require` lines** (enforced in CI).
+- **0 Operating System Packages:** Runs directly inside `FROM scratch` as non-root `65532:65532` with `readOnlyRootFilesystem: true`—no Alpine, no `libc`/`musl`, no OpenSSL/PCRE/zlib C shared libraries, and no `/bin/sh`.
+
+---
+
+## Why `zerven` Instead of `nginx:alpine` or `Caddy` for Static & SPA Containers?
+
+| Capability | `nginx:alpine` | `Caddy` | **`zerven`** |
+| :--- | :--- | :--- | :--- |
+| **Runs in `FROM scratch` (0 OS packages, no shell)** | No (Alpine + C libs) | Possible, rarely default | **Yes (default)** |
+| **Third-party library dependencies** | C `openssl`, `pcre2`, `zlib`, `musl` | `200+` Go modules | **`0` (`100%` Go stdlib)** |
+| **Chunk-safe SPA routing (strict `404` on rotated `/assets/*.js`)** | Manual regex config | Manual `Caddyfile` matchers | **Built-in (`-spa`)** |
+| **RAM-only runtime `PUBLIC_*` `ENV` injection (`readOnlyRootFilesystem: true`)** | Needs `/bin/sh` + writable `envsubst` | Not built-in | **Built-in (`-env-prefix PUBLIC_` + `/__env.js`)** |
+| **Pre-compressed `.br` + `.zst` + `.gz` build & zero-CPU serving** | External CLI + `ngx_brotli` module | Serves only (won't generate) | **Built-in (`-precompress` + serving)** |
+| **Built-in Docker `HEALTHCHECK` client without `curl`/`wget`** | Needs `curl`/`wget` package | No | **Built-in (`zerven -probe`)** |
+| **Per-IP rate-limiting & multi-backend `/api/` failover pools** | Config directives | Requires custom `xcaddy` build | **Built-in (`-rate`, `-proxy`)** |
+
+---
+
+## 1. Install
+
+```bash
+# From source (runs go vet + race-detector unit tests, installs to ~/.local/bin/zerven)
+make install
+
+# Or via Go toolchain (once published)
+go install github.com/lwangapatrick/zerven@latest
+```
+
+---
+
+## 2. CLI Quickstart
+
+```bash
+# 1. Serve any static folder (strict 404 mode) or browse files (-list)
+zerven ./public -port 8080
+zerven ./docs -list -port 9000
+
+# 2. Pre-compress sidecars (.gz + .br/.zst when Node 22.15+/24+ is on PATH) & serve an SPA
+zerven -precompress ./dist
+zerven ./dist -spa -port 3000
+
+# 3. Build-Once, Deploy-Anywhere: inject PUBLIC_* env vars purely in RAM (zero disk writes!)
+PUBLIC_API_URL=https://api.staging.example.com PUBLIC_ENV=staging \
+  zerven ./dist -spa -env-prefix PUBLIC_ -port 3000
+# Fetch CSP-safe external env script:
+curl -s http://localhost:3000/__env.js
+
+# 4. Per-IP token-bucket rate limit + RE2 regex rewrites + load-balanced /api pool
+zerven ./dist -spa -port 3000 \
+  -rate 30 -burst 60 \
+  -rewrite '^/legacy/(.*)$=/app/$1:301' \
+  -proxy '/api/=http://127.0.0.1:8001,http://127.0.0.1:8002' \
+  -lb-strategy least-conn -lb-health-path /healthz
+
+# 5. Self-contained container health probe (works inside FROM scratch without curl!)
+zerven -probe http://127.0.0.1:3000/healthz
+```
+
+---
+
+## 3. Production `FROM scratch` Docker Template for Any SPA
+
+Copy [examples/Dockerfile.spa](examples/Dockerfile.spa) into any React, Vite, Vue, Svelte, or Astro project:
+
+```dockerfile
+FROM ghcr.io/lwangapatrick/zerven:latest AS zerven-bin
+
+FROM node:24-alpine AS build-spa
+WORKDIR /app
+COPY package.json package-lock.json* ./
+RUN npm ci
+COPY . .
+RUN npm run build
+COPY --from=zerven-bin /zerven /usr/local/bin/zerven
+RUN zerven -precompress /app/dist
+
+FROM scratch
+COPY --from=zerven-bin /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=zerven-bin /zerven /zerven
+COPY --from=build-spa /app/dist /srv/www
+USER 65532:65532
+EXPOSE 8080
+HEALTHCHECK --interval=15s --timeout=3s --start-period=2s --retries=3 CMD ["/zerven", "-probe"]
+ENTRYPOINT ["/zerven", "/srv/www", "-spa", "-env-prefix", "PUBLIC_", "-port", "8080"]
+```
+
+---
+
+## 4. License & Security
+
+- Licensed under the **[Apache License 2.0](LICENSE)**.
+- Security policy and vulnerability reporting: **[SECURITY.md](SECURITY.md)**.
+- Contribution guidelines: **[CONTRIBUTING.md](CONTRIBUTING.md)**.
+
+---
+
+**Author Block & Attribution**  
+**Prepared by: Lwanga Nyambare**

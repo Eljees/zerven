@@ -1,0 +1,7 @@
+/bin/
+/dist/
+/.acme-certs/
+*.gz
+*.br
+*.zst
+.DS_Store

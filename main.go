@@ -1,0 +1,855 @@
+// zerven — Zero-Dependency, Zero-OS (`FROM scratch`) Static & SPA HTTP Server.
+//
+// Built with 100% pure Go standard library (`0` external modules in `go.mod`,
+// `CGO_ENABLED=0`) for `FROM scratch` containers (`USER 65532:65532`,
+// `readOnlyRootFilesystem: true`) and fast local developer workflows:
+//   1. Pre-compressed `.br` (Brotli) + `.zst` (Zstandard) + `.gz` (Gzip) sidecar
+//      negotiation + pooled stdlib live gzip + `-precompress` build-time generator
+//   2. Chunk-safe SPA routing (`-spa`: immutable `/assets/*`, strict 404 on missing chunks)
+//   3. Build-Once-Deploy-Anywhere RAM-only `PUBLIC_*` ENV injection (`window.__ENV__` + `/__env.js`)
+//   4. Per-IP token-bucket rate limiting, RE2 regex rewrites, and multi-backend LB pools
+//   5. Built-in `-probe` Docker HEALTHCHECK client for `FROM scratch` (no curl/wget needed)
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"flag"
+	"fmt"
+	"html"
+	"io"
+	"io/fs"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"path"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+const (
+	version           = "1.0.0"
+	minGzipBytes      = 1024
+	maxRangeHeaderLen = 512
+	maxRangeSpecCount = 16
+)
+
+var builtinMIMETypes = map[string]string{
+	".avif":        "image/avif",
+	".css":         "text/css; charset=utf-8",
+	".csv":         "text/csv; charset=utf-8",
+	".gif":         "image/gif",
+	".htm":         "text/html; charset=utf-8",
+	".html":        "text/html; charset=utf-8",
+	".ico":         "image/x-icon",
+	".jpeg":        "image/jpeg",
+	".jpg":         "image/jpeg",
+	".js":          "text/javascript; charset=utf-8",
+	".json":        "application/json; charset=utf-8",
+	".map":         "application/json; charset=utf-8",
+	".md":          "text/markdown; charset=utf-8",
+	".mjs":         "text/javascript; charset=utf-8",
+	".mp4":         "video/mp4",
+	".otf":         "font/otf",
+	".pdf":         "application/pdf",
+	".png":         "image/png",
+	".svg":         "image/svg+xml",
+	".ttf":         "font/ttf",
+	".txt":         "text/plain; charset=utf-8",
+	".wasm":        "application/wasm",
+	".webm":        "video/webm",
+	".webmanifest": "application/manifest+json; charset=utf-8",
+	".webp":        "image/webp",
+	".woff":        "font/woff",
+	".woff2":       "font/woff2",
+	".xml":         "application/xml; charset=utf-8",
+}
+
+var compressibleExts = map[string]bool{
+	".css":         true,
+	".csv":         true,
+	".htm":         true,
+	".html":        true,
+	".js":          true,
+	".json":        true,
+	".map":         true,
+	".md":          true,
+	".mjs":         true,
+	".svg":         true,
+	".txt":         true,
+	".webmanifest": true,
+	".xml":         true,
+}
+
+type multiFlag []string
+
+func (m *multiFlag) String() string { return strings.Join(*m, "; ") }
+func (m *multiFlag) Set(v string) error {
+	*m = append(*m, v)
+	return nil
+}
+
+type Config struct {
+	RootDir           string
+	SPAMode           bool
+	DirListing        bool
+	EnableCompression bool
+	EnableCORS        bool
+	Quiet             bool
+	ImmutablePrefixes []string
+	ProxyRules        []string
+	LBStrategy        string
+	LBHealthPath      string
+	LBHealthInterval  time.Duration
+	RewriteSpecs      []string
+	RatePerSec        float64
+	RateBurst         int
+	TrustProxy        bool
+	EnvPrefix         string
+	EnvGlobal         string
+	Environ           []string
+}
+
+type ServerRuntime struct {
+	Handler http.Handler
+	limiter *RateLimiter
+	pools   []*UpstreamPool
+}
+
+func (sr *ServerRuntime) Close() {
+	if sr == nil {
+		return
+	}
+	sr.limiter.Close()
+	for _, p := range sr.pools {
+		p.Close()
+	}
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+	bytes  int64
+	note   string
+}
+
+func (sr *statusRecorder) WriteHeader(code int) {
+	sr.status = code
+	sr.ResponseWriter.WriteHeader(code)
+}
+
+func (sr *statusRecorder) Write(b []byte) (int, error) {
+	if sr.status == 0 {
+		sr.status = http.StatusOK
+	}
+	n, err := sr.ResponseWriter.Write(b)
+	sr.bytes += int64(n)
+	return n, err
+}
+
+func setNote(w http.ResponseWriter, note string) {
+	if sr, ok := w.(*statusRecorder); ok {
+		if sr.note == "" {
+			sr.note = note
+		} else {
+			sr.note = sr.note + "," + note
+		}
+	}
+}
+
+func mimeForPath(filePath string) string {
+	ext := strings.ToLower(filepath.Ext(filePath))
+	if ct, ok := builtinMIMETypes[ext]; ok {
+		return ct
+	}
+	return "application/octet-stream"
+}
+
+func isCompressibleExt(filePath string) bool {
+	return compressibleExts[strings.ToLower(filepath.Ext(filePath))]
+}
+
+func setSecurityHeaders(h http.Header, enableCORS bool) {
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("X-Frame-Options", "SAMEORIGIN")
+	h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
+	if enableCORS {
+		h.Set("Access-Control-Allow-Origin", "*")
+		h.Set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
+	}
+}
+
+func etagMatches(ifNoneMatch, etag string) bool {
+	if ifNoneMatch == "" {
+		return false
+	}
+	if strings.TrimSpace(ifNoneMatch) == "*" {
+		return true
+	}
+	weakStripped := strings.TrimPrefix(etag, "W/")
+	for _, cand := range strings.Split(ifNoneMatch, ",") {
+		c := strings.TrimSpace(cand)
+		if c == etag || strings.TrimPrefix(c, "W/") == weakStripped {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveWithinRoot(rootAbs, rootReal, relClean string) (string, fs.FileInfo, bool) {
+	if isSidecarPath(relClean) {
+		return "", nil, false
+	}
+	relFromSlash := filepath.FromSlash(strings.TrimPrefix(relClean, "/"))
+	candidate := filepath.Join(rootAbs, relFromSlash)
+	relCheck, err := filepath.Rel(rootAbs, candidate)
+	if err != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
+		return "", nil, false
+	}
+	fi, err := os.Lstat(candidate)
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 {
+		return "", nil, false
+	}
+	candReal, err := filepath.EvalSymlinks(candidate)
+	if err != nil {
+		return "", nil, false
+	}
+	relReal, err := filepath.Rel(rootReal, candReal)
+	if err != nil || relReal == ".." || strings.HasPrefix(relReal, ".."+string(filepath.Separator)) {
+		return "", nil, false
+	}
+	return candReal, fi, true
+}
+
+func isRegularFileWithinRoot(rootAbs, rootReal, relClean string) (string, fs.FileInfo, bool) {
+	p, fi, ok := resolveWithinRoot(rootAbs, rootReal, relClean)
+	if !ok || !fi.Mode().IsRegular() {
+		return "", nil, false
+	}
+	return p, fi, true
+}
+
+func hasImmutablePrefix(cleanPath string, prefixes []string) bool {
+	for _, p := range prefixes {
+		if p != "" && strings.HasPrefix(cleanPath, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func writeNotFound(w http.ResponseWriter, enableCORS bool) {
+	setSecurityHeaders(w.Header(), enableCORS)
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.WriteHeader(http.StatusNotFound)
+	_, _ = io.WriteString(w, "404 page not found\n")
+}
+
+func renderDirectoryListing(w http.ResponseWriter, r *http.Request, dirReal, cleanPath string, enableCORS bool) {
+	entries, err := os.ReadDir(dirReal)
+	if err != nil {
+		writeNotFound(w, enableCORS)
+		return
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].IsDir() != entries[j].IsDir() {
+			return entries[i].IsDir()
+		}
+		return entries[i].Name() < entries[j].Name()
+	})
+
+	setSecurityHeaders(w.Header(), enableCORS)
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	setNote(w, "dir-list")
+	if r.Method == http.MethodHead {
+		return
+	}
+
+	escapedTitle := html.EscapeString(cleanPath)
+	_, _ = fmt.Fprintf(w, "<!doctype html><html><head><meta charset=\"utf-8\"><title>Index of %s</title>", escapedTitle)
+	_, _ = io.WriteString(w, "<style>body{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;max-width:820px;margin:2rem auto;padding:0 1rem;color:#111}a{text-decoration:none;color:#0969da}a:hover{text-decoration:underline}li{padding:4px 0;display:flex;justify-content:space-between;border-bottom:1px solid #eee}</style></head><body>")
+	_, _ = fmt.Fprintf(w, "<h2>Index of %s</h2><ul>", escapedTitle)
+	if cleanPath != "/" {
+		parent := path.Dir(strings.TrimSuffix(cleanPath, "/"))
+		if !strings.HasSuffix(parent, "/") {
+			parent += "/"
+		}
+		_, _ = fmt.Fprintf(w, "<li><a href=\"%s\">../</a><span>dir</span></li>", html.EscapeString(parent))
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if isSidecarPath("/" + name) {
+			continue
+		}
+		display := name
+		sizeLabel := ""
+		if e.IsDir() {
+			display += "/"
+			sizeLabel = "dir"
+		} else if info, err := e.Info(); err == nil {
+			sizeLabel = fmt.Sprintf("%d B", info.Size())
+		}
+		href := path.Join(cleanPath, name)
+		if e.IsDir() && !strings.HasSuffix(href, "/") {
+			href += "/"
+		}
+		_, _ = fmt.Fprintf(w, "<li><a href=\"%s\">%s</a><span>%s</span></li>", html.EscapeString(href), html.EscapeString(display), sizeLabel)
+	}
+	_, _ = io.WriteString(w, "</ul></body></html>\n")
+}
+
+func serveStaticFile(w http.ResponseWriter, r *http.Request, filePath string, fi fs.FileInfo, cacheControl string, cfg Config) {
+	h := w.Header()
+	setSecurityHeaders(h, cfg.EnableCORS)
+	h.Set("Content-Type", mimeForPath(filePath))
+	if cacheControl != "" {
+		h.Set("Cache-Control", cacheControl)
+	}
+
+	compressible := cfg.EnableCompression && isCompressibleExt(filePath)
+	if compressible {
+		h.Add("Vary", "Accept-Encoding")
+	}
+
+	etag := fmt.Sprintf(`W/"%x-%x"`, fi.ModTime().UnixNano(), fi.Size())
+	h.Set("ETag", etag)
+	if etagMatches(r.Header.Get("If-None-Match"), etag) {
+		setNote(w, "304-etag")
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+
+	if compressible {
+		candidates := acceptedEncodings(r)
+		gzipAccepted := false
+		for _, cand := range candidates {
+			if cand.name == "gzip" {
+				gzipAccepted = true
+			}
+			// 1. Zero-CPU pre-compressed sidecar (.br, .zst, or .gz)
+			sidecar := filePath + cand.ext
+			if scInfo, err := os.Lstat(sidecar); err == nil && scInfo.Mode().IsRegular() {
+				if scFile, err := os.Open(sidecar); err == nil {
+					defer scFile.Close()
+					h.Set("Content-Encoding", cand.name)
+					h.Set("Content-Length", strconv.FormatInt(scInfo.Size(), 10))
+					h.Set("Last-Modified", fi.ModTime().UTC().Format(http.TimeFormat))
+					setNote(w, cand.name+"-sidecar")
+					w.WriteHeader(http.StatusOK)
+					if r.Method != http.MethodHead {
+						_, _ = io.Copy(w, scFile)
+					}
+					return
+				}
+			}
+		}
+
+		// 2. Pooled stdlib on-the-fly gzip fallback when sidecars haven't been pre-built
+		if gzipAccepted && fi.Size() >= minGzipBytes {
+			rawFile, err := os.Open(filePath)
+			if err != nil {
+				writeNotFound(w, cfg.EnableCORS)
+				return
+			}
+			defer rawFile.Close()
+			h.Set("Content-Encoding", "gzip")
+			h.Set("Last-Modified", fi.ModTime().UTC().Format(http.TimeFormat))
+			setNote(w, "gzip-live")
+			w.WriteHeader(http.StatusOK)
+			if r.Method == http.MethodHead {
+				return
+			}
+			_ = streamLiveGzip(w, rawFile)
+			return
+		}
+	}
+
+	if rng := r.Header.Get("Range"); rng != "" {
+		if len(rng) > maxRangeHeaderLen || strings.Count(rng, ",") > maxRangeSpecCount {
+			setNote(w, "416-range-cap")
+			h.Set("Content-Range", fmt.Sprintf("bytes */%d", fi.Size()))
+			w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		setNote(w, "range")
+	} else {
+		setNote(w, "raw")
+	}
+
+	rawFile, err := os.Open(filePath)
+	if err != nil {
+		writeNotFound(w, cfg.EnableCORS)
+		return
+	}
+	defer rawFile.Close()
+	http.ServeContent(w, r, fi.Name(), fi.ModTime(), rawFile)
+}
+
+func NewServerRuntime(cfg Config) (*ServerRuntime, error) {
+	rootAbs, err := filepath.Abs(cfg.RootDir)
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(rootAbs)
+	if err != nil || !info.IsDir() {
+		return nil, fmt.Errorf("root directory %q does not exist or is not a directory", rootAbs)
+	}
+	rootReal := rootAbs
+	if resolved, err := filepath.EvalSymlinks(rootAbs); err == nil {
+		rootReal = resolved
+	}
+
+	rewrites, err := ParseRewriteRules(cfg.RewriteSpecs)
+	if err != nil {
+		return nil, err
+	}
+
+	pools, err := ParseProxyPools(cfg.ProxyRules, cfg.LBStrategy, cfg.LBHealthPath, cfg.LBHealthInterval)
+	if err != nil {
+		return nil, err
+	}
+
+	limiter := NewRateLimiter(cfg.RatePerSec, cfg.RateBurst, cfg.TrustProxy)
+
+	var envJSAsset *InMemoryAsset
+	var envIndexAsset *InMemoryAsset
+	if strings.TrimSpace(cfg.EnvPrefix) != "" {
+		envSource := cfg.Environ
+		if envSource == nil {
+			envSource = os.Environ()
+		}
+		pubEnv := CollectPublicEnv(cfg.EnvPrefix, envSource)
+		idxPath := ""
+		if fp, _, ok := isRegularFileWithinRoot(rootAbs, rootReal, "/index.html"); ok {
+			idxPath = fp
+		}
+		var envErr error
+		envJSAsset, envIndexAsset, envErr = BuildRuntimeEnvBundle(idxPath, cfg.EnvGlobal, pubEnv)
+		if envErr != nil {
+			limiter.Close()
+			for _, p := range pools {
+				p.Close()
+			}
+			return nil, envErr
+		}
+	}
+
+	core := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rawPath := r.URL.Path
+		if strings.ContainsRune(rawPath, '\x00') || strings.ContainsRune(rawPath, '\\') {
+			setSecurityHeaders(w.Header(), cfg.EnableCORS)
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+
+		// 1. Per-IP token-bucket rate limiter (exempting /healthz probes)
+		if limiter != nil && rawPath != "/healthz" {
+			allowed, remaining, retryAfter := limiter.Allow(r)
+			limiter.WriteRateHeaders(w.Header(), remaining)
+			if !allowed {
+				setSecurityHeaders(w.Header(), cfg.EnableCORS)
+				w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+				w.Header().Set("Cache-Control", "no-store")
+				setNote(w, "429-ratelimit")
+				http.Error(w, "429 too many requests", http.StatusTooManyRequests)
+				return
+			}
+		}
+
+		// 2. RE2 regex URL rewrites & HTTP redirects
+		if len(rewrites) > 0 {
+			if target, code, matched := EvaluateRewrites(rawPath, rewrites); matched {
+				if code != 0 {
+					if r.URL.RawQuery != "" && !strings.Contains(target, "?") {
+						target += "?" + r.URL.RawQuery
+					}
+					setSecurityHeaders(w.Header(), cfg.EnableCORS)
+					setNote(w, fmt.Sprintf("redirect:%d->%s", code, target))
+					http.Redirect(w, r, target, code)
+					return
+				}
+				setNote(w, "rewrite:"+target)
+				rawPath = target
+				r.URL.Path = target
+			}
+		}
+
+		// 3. Multi-backend load-balanced reverse proxy pools
+		for _, pool := range pools {
+			if strings.HasPrefix(rawPath, pool.Prefix) {
+				pool.ServeHTTP(w, r)
+				return
+			}
+		}
+
+		if cfg.EnableCORS && r.Method == http.MethodOptions {
+			setSecurityHeaders(w.Header(), true)
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			setSecurityHeaders(w.Header(), cfg.EnableCORS)
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+
+		cleanPath := path.Clean("/" + rawPath)
+
+		if cleanPath == "/healthz" {
+			setSecurityHeaders(w.Header(), cfg.EnableCORS)
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			setNote(w, "healthz")
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = io.WriteString(w, "ok\n")
+			}
+			return
+		}
+
+		if cleanPath == "/__env.js" && envJSAsset != nil {
+			envJSAsset.ServeHTTP(w, r, cfg.EnableCORS, cfg.EnableCompression)
+			return
+		}
+
+		if (cleanPath == "/" || cleanPath == "/index.html") && envIndexAsset != nil {
+			envIndexAsset.ServeHTTP(w, r, cfg.EnableCORS, cfg.EnableCompression)
+			return
+		}
+
+		if cleanPath == "/api" || strings.HasPrefix(cleanPath, "/api/") {
+			writeNotFound(w, cfg.EnableCORS)
+			return
+		}
+
+		if hasImmutablePrefix(cleanPath, cfg.ImmutablePrefixes) {
+			if fp, fi, ok := isRegularFileWithinRoot(rootAbs, rootReal, cleanPath); ok {
+				serveStaticFile(w, r, fp, fi, "public, max-age=31536000, immutable", cfg)
+				return
+			}
+			writeNotFound(w, cfg.EnableCORS)
+			return
+		}
+
+		if resolvedPath, fi, ok := resolveWithinRoot(rootAbs, rootReal, cleanPath); ok {
+			if fi.Mode().IsRegular() {
+				cc := "public, max-age=3600"
+				lower := strings.ToLower(cleanPath)
+				if strings.HasSuffix(lower, ".html") || strings.HasSuffix(lower, "/version.json") {
+					cc = "no-cache"
+				}
+				if cleanPath == "/version.json" {
+					cc = "no-store"
+				}
+				serveStaticFile(w, r, resolvedPath, fi, cc, cfg)
+				return
+			}
+			if fi.IsDir() {
+				if rawPath != "/" && !strings.HasSuffix(rawPath, "/") {
+					target := cleanPath + "/"
+					if r.URL.RawQuery != "" {
+						target += "?" + r.URL.RawQuery
+					}
+					setSecurityHeaders(w.Header(), cfg.EnableCORS)
+					w.Header().Set("Location", target)
+					w.WriteHeader(http.StatusMovedPermanently)
+					return
+				}
+				indexRel := path.Join(cleanPath, "index.html")
+				if fp, idxFi, hasIdx := isRegularFileWithinRoot(rootAbs, rootReal, indexRel); hasIdx {
+					serveStaticFile(w, r, fp, idxFi, "no-cache", cfg)
+					return
+				}
+				if cfg.DirListing {
+					renderDirectoryListing(w, r, resolvedPath, cleanPath, cfg.EnableCORS)
+					return
+				}
+			}
+		}
+
+		if cfg.SPAMode {
+			if envIndexAsset != nil {
+				setNote(w, "spa-fallback")
+				envIndexAsset.ServeHTTP(w, r, cfg.EnableCORS, cfg.EnableCompression)
+				return
+			}
+			if fp, fi, ok := isRegularFileWithinRoot(rootAbs, rootReal, "/index.html"); ok {
+				setNote(w, "spa-fallback")
+				serveStaticFile(w, r, fp, fi, "no-cache", cfg)
+				return
+			}
+		}
+
+		writeNotFound(w, cfg.EnableCORS)
+	})
+
+	var handler http.Handler = core
+	if !cfg.Quiet {
+		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			start := time.Now()
+			rec := &statusRecorder{ResponseWriter: w}
+			core.ServeHTTP(rec, r)
+			if rec.status == 0 {
+				rec.status = http.StatusOK
+			}
+			note := ""
+			if rec.note != "" {
+				note = " [" + rec.note + "]"
+			}
+			log.Printf("%s %d %s (%d B)%s %s", r.Method, rec.status, r.URL.RequestURI(), rec.bytes, note, time.Since(start).Round(time.Microsecond))
+		})
+	}
+
+	return &ServerRuntime{
+		Handler: handler,
+		limiter: limiter,
+		pools:   pools,
+	}, nil
+}
+
+func NewHandler(cfg Config) (http.Handler, error) {
+	rt, err := NewServerRuntime(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return rt.Handler, nil
+}
+
+func printUsage() {
+	fmt.Fprintf(os.Stderr, `zerven v%s — Zero-Dependency, Zero-OS (FROM scratch) Static & SPA Server (%s/%s)
+
+USAGE:
+  zerven [flags] [directory]
+
+EXAMPLES:
+  # 1. Serve a static site or Vite/React SPA
+  zerven ./dist -spa -port 3000
+  zerven ./docs -list -port 9000
+
+  # 2. Build-time sidecar pre-compression (.gz + .br/.zst when node:zlib is present)
+  zerven -precompress ./dist
+
+  # 3. Build-Once-Deploy-Anywhere RAM-only runtime ENV injection (works on read-only FROM scratch!)
+  PUBLIC_API_URL=https://api.example.com zerven ./dist -spa -env-prefix PUBLIC_
+
+  # 4. Per-IP rate limiting + RE2 regex rewrites + multi-backend load balancing
+  zerven ./dist -spa -rate 20 -burst 40 \
+    -rewrite '^/legacy/(.*)$=/app/$1:301' \
+    -proxy '/api/=http://127.0.0.1:8001,http://127.0.0.1:8002' -lb-strategy least-conn
+
+  # 5. Self-contained Docker HEALTHCHECK inside FROM scratch (no curl/wget needed!)
+  zerven -probe http://127.0.0.1:8080/healthz
+
+FLAGS:
+`, version, runtime.GOOS, runtime.GOARCH)
+	flag.PrintDefaults()
+}
+
+func reorderArgsForStdlibFlag(args []string) []string {
+	valueFlags := map[string]bool{
+		"-root": true, "--root": true,
+		"-port": true, "--port": true,
+		"-addr": true, "--addr": true,
+		"-immutable": true, "--immutable": true,
+		"-proxy": true, "--proxy": true,
+		"-lb-strategy": true, "--lb-strategy": true,
+		"-lb-health-path": true, "--lb-health-path": true,
+		"-lb-health-interval": true, "--lb-health-interval": true,
+		"-rewrite": true, "--rewrite": true,
+		"-rate": true, "--rate": true,
+		"-burst": true, "--burst": true,
+		"-precompress": true, "--precompress": true,
+		"-probe": true, "--probe": true,
+		"-tls-cert": true, "--tls-cert": true,
+		"-tls-key": true, "--tls-key": true,
+		"-env-prefix": true, "--env-prefix": true,
+		"-env-global": true, "--env-global": true,
+	}
+	var flagsPart, posPart []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			posPart = append(posPart, args[i+1:]...)
+			break
+		}
+		if strings.HasPrefix(a, "-") && a != "-" {
+			flagsPart = append(flagsPart, a)
+			if !strings.Contains(a, "=") && valueFlags[a] && i+1 < len(args) {
+				i++
+				flagsPart = append(flagsPart, args[i])
+			}
+		} else {
+			posPart = append(posPart, a)
+		}
+	}
+	return append(flagsPart, posPart...)
+}
+
+func main() {
+	flag.Usage = printUsage
+
+	var proxyFlags multiFlag
+	var rewriteFlags multiFlag
+
+	rootFlag := flag.String("root", ".", "Directory to serve (or pass as first positional argument)")
+	portFlag := flag.Int("port", 8080, "TCP port to listen on (ignored if -addr is set)")
+	addrFlag := flag.String("addr", "", "Explicit bind address, e.g. 127.0.0.1:8080 or :8080")
+	spaFlag := flag.Bool("spa", false, "Enable chunk-safe SPA mode (fallback unknown routes to /index.html)")
+	listFlag := flag.Bool("list", false, "Enable HTML directory listing when index.html is absent")
+	gzipFlag := flag.Bool("gzip", true, "Serve .br/.zst/.gz sidecars + pooled stdlib live gzip")
+	corsFlag := flag.Bool("cors", false, "Add permissive CORS headers (Access-Control-Allow-Origin: *)")
+	quietFlag := flag.Bool("quiet", false, "Disable per-request access logs (recommended for benchmarks)")
+	immutableFlag := flag.String("immutable", "/assets/", "Comma-separated URL prefixes for 1-year immutable caching")
+
+	flag.Var(&proxyFlags, "proxy", "Reverse proxy / LB pool rule (repeatable): /api/=http://host1:8001,http://host2:8002")
+	lbStrategyFlag := flag.String("lb-strategy", "round-robin", "Load-balancing strategy: round-robin or least-conn")
+	lbHealthPathFlag := flag.String("lb-health-path", "/healthz", "Active health check path for multi-backend pools (empty to disable)")
+	lbHealthIntervalFlag := flag.Duration("lb-health-interval", 5*time.Second, "Active health check interval for multi-backend pools")
+
+	flag.Var(&rewriteFlags, "rewrite", "RE2 regex rewrite/redirect rule (repeatable): '^/old/(.*)$=/new/$1[:301|302|307|308]'")
+
+	rateFlag := flag.Float64("rate", 0, "Per-IP steady rate limit in requests/sec (0 = disabled)")
+	burstFlag := flag.Int("burst", 0, "Per-IP token-bucket burst allowance (defaults to ceil(-rate))")
+	trustProxyFlag := flag.Bool("trust-proxy", false, "Trust X-Forwarded-For / X-Real-IP headers for per-IP rate limiting")
+
+	envPrefixFlag := flag.String("env-prefix", "", "Comma-separated env var prefixes to inject in-memory into index.html & /__env.js (e.g. PUBLIC_)")
+	envGlobalFlag := flag.String("env-global", "__ENV__", "Window global variable name for runtime env injection (window.<name>)")
+
+	precompressFlag := flag.String("precompress", "", "Pre-compress eligible text assets (>= 1 KB) in directory and exit")
+	probeFlag := flag.String("probe", "", "Run HTTP healthcheck probe against URL (e.g. http://127.0.0.1:8080/healthz) and exit 0/1")
+	tlsCertFlag := flag.String("tls-cert", "", "Path to TLS certificate PEM (enables HTTPS & HTTP/2)")
+	tlsKeyFlag := flag.String("tls-key", "", "Path to TLS private key PEM")
+	versionFlag := flag.Bool("version", false, "Print version and Go toolchain info")
+
+	// Allow bare `-probe` at end of args with default URL `http://127.0.0.1:8080/healthz`.
+	rawArgs := os.Args[1:]
+	for i, a := range rawArgs {
+		if (a == "-probe" || a == "--probe") && (i+1 == len(rawArgs) || strings.HasPrefix(rawArgs[i+1], "-")) {
+			rawArgs[i] = "-probe=http://127.0.0.1:8080/healthz"
+		}
+	}
+	_ = flag.CommandLine.Parse(reorderArgsForStdlibFlag(rawArgs))
+
+	if *versionFlag {
+		fmt.Printf("zerven v%s (%s %s/%s, zero-deps stdlib)\n", version, runtime.Version(), runtime.GOOS, runtime.GOARCH)
+		return
+	}
+
+	if *probeFlag != "" {
+		if err := RunHealthProbe(*probeFlag, 3*time.Second); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	if *precompressFlag != "" {
+		st, err := PrecompressTree(*precompressFlag)
+		if err != nil {
+			log.Fatalf("precompress failed: %v", err)
+		}
+		fmt.Printf("zerven precompressed %d asset(s) under %s (raw=%d B -> .gz=%d [%d], .br=[%d], .zst=[%d])\n",
+			st.FilesProcessed, *precompressFlag, st.RawBytes, st.GzipBytes, st.GzipCreated, st.BrotliCreated, st.ZstdCreated)
+		return
+	}
+
+	rootDir := *rootFlag
+	if flag.NArg() > 0 {
+		rootDir = flag.Arg(0)
+	}
+
+	listenAddr := *addrFlag
+	if listenAddr == "" {
+		listenAddr = fmt.Sprintf(":%d", *portFlag)
+	}
+
+	var immPrefixes []string
+	for _, p := range strings.Split(*immutableFlag, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			immPrefixes = append(immPrefixes, p)
+		}
+	}
+
+	cfg := Config{
+		RootDir:           rootDir,
+		SPAMode:           *spaFlag,
+		DirListing:        *listFlag,
+		EnableCompression: *gzipFlag,
+		EnableCORS:        *corsFlag,
+		Quiet:             *quietFlag,
+		ImmutablePrefixes: immPrefixes,
+		ProxyRules:        proxyFlags,
+		LBStrategy:        *lbStrategyFlag,
+		LBHealthPath:      *lbHealthPathFlag,
+		LBHealthInterval:  *lbHealthIntervalFlag,
+		RewriteSpecs:      rewriteFlags,
+		RatePerSec:        *rateFlag,
+		RateBurst:         *burstFlag,
+		TrustProxy:        *trustProxyFlag,
+		EnvPrefix:         *envPrefixFlag,
+		EnvGlobal:         *envGlobalFlag,
+	}
+
+	rt, err := NewServerRuntime(cfg)
+	if err != nil {
+		log.Fatalf("startup error: %v", err)
+	}
+	defer rt.Close()
+
+	srv := &http.Server{
+		Addr:              listenAddr,
+		Handler:           rt.Handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
+
+	scheme := "http"
+	if *tlsCertFlag != "" && *tlsKeyFlag != "" {
+		scheme = "https"
+		srv.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	displayAddr := listenAddr
+	if strings.HasPrefix(displayAddr, ":") {
+		displayAddr = "localhost" + displayAddr
+	}
+	absRoot, _ := filepath.Abs(rootDir)
+
+	go func() {
+		log.Printf("zerven v%s serving %s on %s://%s (spa=%v rate=%.1f/s rewrites=%d pools=%d env=%q)",
+			version, absRoot, scheme, displayAddr, cfg.SPAMode, cfg.RatePerSec, len(cfg.RewriteSpecs), len(cfg.ProxyRules), cfg.EnvPrefix)
+		var serveErr error
+		if scheme == "https" {
+			serveErr = srv.ListenAndServeTLS(*tlsCertFlag, *tlsKeyFlag)
+		} else {
+			serveErr = srv.ListenAndServe()
+		}
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			log.Fatalf("listen failed: %v", serveErr)
+		}
+	}()
+
+	<-ctx.Done()
+	stop()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = srv.Shutdown(shutdownCtx)
+}
