@@ -6,7 +6,9 @@ WORKDIR /src
 COPY go.mod *.go ./
 RUN CGO_ENABLED=0 go test ./... && \
     CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /zerven . && \
-    mkdir -p /srv/www && chmod 0755 /srv/www
+    mkdir -p /srv/www && \
+    printf '<!doctype html><meta charset="utf-8"><title>zerven</title><h1>zerven is running</h1>\n' > /srv/www/index.html && \
+    chmod 0755 /srv/www && chmod 0644 /srv/www/index.html
 
 FROM scratch
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt

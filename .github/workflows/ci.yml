@@ -52,16 +52,23 @@ jobs:
       - name: Smoke-Test Container & Built-In -probe Healthcheck
         run: |
           docker run -d --read-only --name zerven-smoke -p 18080:8080 zerven:ci
-          sleep 1
+          for i in 1 2 3 4 5; do
+            if docker exec zerven-smoke /zerven -probe http://127.0.0.1:8080/healthz 2>/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          docker logs zerven-smoke
           docker exec zerven-smoke /zerven -probe http://127.0.0.1:8080/healthz
           curl -fsSI http://127.0.0.1:18080/healthz
+          curl -fsS http://127.0.0.1:18080/ | grep -q "zerven"
           docker rm -f zerven-smoke
 
-      - name: Trivy Container Scan (Strict 0-CVE Gate)
-        uses: aquasecurity/trivy-action@0.28.0
-        with:
-          image-ref: "zerven:ci"
-          format: "table"
-          exit-code: "1"
-          ignore-unfixed: false
-          severity: "CRITICAL,HIGH,MEDIUM,LOW"
+      - name: Trivy Container Scan (Strict 0-CVE Gate via Official Container)
+        run: |
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            ghcr.io/aquasecurity/trivy:latest image \
+            --exit-code 1 \
+            --severity CRITICAL,HIGH,MEDIUM,LOW \
+            zerven:ci
