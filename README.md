@@ -29,11 +29,17 @@
 ## 1. Install
 
 ```bash
-# From source (runs go vet + race-detector unit tests, installs to ~/.local/bin/zerven)
-make install
+# Option A: Pre-built static binary from GitHub Releases (no Go required — macOS/Linux)
+OS=$(uname -s | tr '[:upper:]' '[:lower:]')
+ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
+curl -fsSL "https://github.com/lwangapatrick/zerven/releases/latest/download/zerven_1.0.1_${OS}_${ARCH}.tar.gz" | tar -xz zerven
+sudo mv zerven /usr/local/bin/zerven
 
-# Or via Go toolchain (once published)
+# Option B: Via Go toolchain
 go install github.com/lwangapatrick/zerven@latest
+
+# Option C: From source (runs go vet + race-detector unit tests -> ~/.local/bin/zerven)
+make install
 ```
 
 ---
@@ -96,7 +102,23 @@ ENTRYPOINT ["/zerven", "/srv/www", "-spa", "-env-prefix", "PUBLIC_", "-port", "8
 
 ---
 
-## 4. License & Security
+## 4. Supply-Chain Verification & Reproducible Benchmarks
+
+Every official `ghcr.io/lwangapatrick/zerven` multi-arch `FROM scratch` release image carries a cryptographic **SLSA Build Provenance Attestation** verifiable with the GitHub CLI:
+
+```bash
+gh attestation verify oci://ghcr.io/lwangapatrick/zerven:latest --owner lwangapatrick
+```
+
+Run the built-in Go microbenchmark suite locally anytime:
+
+```bash
+go test -bench=. -benchmem ./...
+```
+
+---
+
+## 5. License & Security
 
 - Licensed under the **[Apache License 2.0](LICENSE)**.
 - Security policy and vulnerability reporting: **[SECURITY.md](SECURITY.md)**.

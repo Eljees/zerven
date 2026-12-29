@@ -275,6 +275,9 @@ func TestMultiBackendLoadBalancerFailoverAndHealthRecovery(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		rec := httptest.NewRecorder()
 		rt.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/items", nil))
+		if rec.Header().Get("X-Upstream-Backend") != "" {
+			t.Fatal("X-Upstream-Backend must NOT leak internal upstream URLs when DebugHeaders is false")
+		}
 		seen[rec.Body.String()]++
 	}
 	if seen["backend-1"] != 2 || seen["backend-2"] != 2 {

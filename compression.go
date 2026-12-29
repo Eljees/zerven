@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"compress/gzip"
+	"encoding/json"
 	"fmt"
 	"io"
 	"io/fs"
@@ -129,51 +131,70 @@ type PrecompressStats struct {
 	GzipBytes      int64
 }
 
-// inlineNodeZlibHelper uses Node 22.15+/24+ built-in `node:zlib` (when `node` is present
-// on the build host) to emit `.br` (quality 11) and `.zst` (level 19) sidecars with zero
-// npm or Go dependencies. If `node` is absent, PrecompressTree cleanly emits `.gz` sidecars.
-const inlineNodeZlibHelper = `
-const fs = require("node:fs");
+// batchNodeZlibHelper compresses an entire list of file paths (passed as a JSON array
+// on stdin to avoid OS ARG_MAX limits and per-file process spawn overhead) in ONE
+// parallel Node 22.15+/24+ `node:zlib` pass using libuv's C++ threadpool.
+const batchNodeZlibHelper = `
+const fs = require("node:fs/promises");
+const os = require("node:os");
+const { promisify } = require("node:util");
 const zlib = require("node:zlib");
-const file = process.argv[1];
-const raw = fs.readFileSync(file);
-const st = fs.statSync(file);
-let brOk = 0, zstOk = 0;
-const br = zlib.brotliCompressSync(raw, {
-  params: {
-    [zlib.constants.BROTLI_PARAM_MODE]: zlib.constants.BROTLI_MODE_TEXT,
-    [zlib.constants.BROTLI_PARAM_QUALITY]: zlib.constants.BROTLI_MAX_QUALITY,
-    [zlib.constants.BROTLI_PARAM_SIZE_HINT]: raw.length,
-  },
-});
-if (br.length < raw.length) {
-  fs.writeFileSync(file + ".br", br, { mode: 0o644 });
-  fs.utimesSync(file + ".br", st.atime, st.mtime);
-  brOk = 1;
+
+const brotliAsync = promisify(zlib.brotliCompress);
+const zstdAsync = typeof zlib.zstdCompress === "function" ? promisify(zlib.zstdCompress) : null;
+
+async function writeAtomic(dst, rawLen, st, buf) {
+  if (!buf || buf.length >= rawLen) return false;
+  const tmp = dst + ".tmp";
+  await fs.writeFile(tmp, buf, { mode: 0o644 });
+  await fs.utimes(tmp, st.atime, st.mtime);
+  await fs.rename(tmp, dst);
+  return true;
 }
-if (typeof zlib.zstdCompressSync === "function") {
-  const opts = zlib.constants && typeof zlib.constants.ZSTD_c_compressionLevel === "number"
-    ? { params: { [zlib.constants.ZSTD_c_compressionLevel]: 19 } } : undefined;
-  const zst = opts ? zlib.zstdCompressSync(raw, opts) : zlib.zstdCompressSync(raw);
-  if (zst.length < raw.length) {
-    fs.writeFileSync(file + ".zst", zst, { mode: 0o644 });
-    fs.utimesSync(file + ".zst", st.atime, st.mtime);
-    zstOk = 1;
+
+(async () => {
+  const chunks = [];
+  for await (const c of process.stdin) chunks.push(c);
+  const files = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  const workers = Math.max(2, Math.min(8, os.availableParallelism ? os.availableParallelism() : 4));
+  let idx = 0, brCount = 0, zstCount = 0;
+
+  async function runWorker() {
+    while (idx < files.length) {
+      const file = files[idx++];
+      const [raw, st] = await Promise.all([fs.readFile(file), fs.stat(file)]);
+      const br = await brotliAsync(raw, {
+        params: {
+          [zlib.constants.BROTLI_PARAM_MODE]: zlib.constants.BROTLI_MODE_TEXT,
+          [zlib.constants.BROTLI_PARAM_QUALITY]: zlib.constants.BROTLI_MAX_QUALITY,
+          [zlib.constants.BROTLI_PARAM_SIZE_HINT]: raw.length,
+        },
+      });
+      if (await writeAtomic(file + ".br", raw.length, st, br)) brCount++;
+      if (zstdAsync) {
+        const opts = zlib.constants && typeof zlib.constants.ZSTD_c_compressionLevel === "number"
+          ? { params: { [zlib.constants.ZSTD_c_compressionLevel]: 19 } } : undefined;
+        const zst = opts ? await zstdAsync(raw, opts) : await zstdAsync(raw);
+        if (await writeAtomic(file + ".zst", raw.length, st, zst)) zstCount++;
+      }
+    }
   }
-}
-process.stdout.write(brOk + "," + zstOk);
+  await Promise.all(Array.from({ length: Math.min(workers, files.length || 1) }, runWorker));
+  process.stdout.write(JSON.stringify({ br: brCount, zst: zstCount }));
+})().catch((e) => { console.error(e); process.exit(1); });
 `
 
-// PrecompressTree walks `rootDir` at build time and writes level-9 `.gz` sidecars
-// in pure Go stdlib (plus `.br` and `.zst` sidecars when `node` is available on PATH),
-// normalizing file modes to 0644/0755 for non-root UID 65532 inside `FROM scratch`.
+// PrecompressTree walks `rootDir` at build time, writes level-9 `.gz` sidecars
+// in pure Go stdlib, and executes a single batched parallel `node:zlib` pass
+// (when `node` is on PATH) to emit `.br` (quality 11) and `.zst` (level 19) sidecars.
 func PrecompressTree(rootDir string) (PrecompressStats, error) {
 	var stats PrecompressStats
 	rootAbs, err := filepath.Abs(rootDir)
 	if err != nil {
 		return stats, err
 	}
-	nodeBin, _ := exec.LookPath("node")
+
+	var eligiblePaths []string
 
 	err = filepath.WalkDir(rootAbs, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -201,6 +222,7 @@ func PrecompressTree(rootDir string) (PrecompressStats, error) {
 		}
 		stats.FilesProcessed++
 		stats.RawBytes += int64(len(rawBytes))
+		eligiblePaths = append(eligiblePaths, p)
 
 		// 1. Pure Go stdlib level-9 `.gz` sidecar
 		tmpGz := p + ".gz.tmp"
@@ -234,23 +256,28 @@ func PrecompressTree(rootDir string) (PrecompressStats, error) {
 			_ = os.Remove(tmpGz)
 			stats.GzipBytes += fi.Size()
 		}
+		return nil
+	})
+	if err != nil || len(eligiblePaths) == 0 {
+		return stats, err
+	}
 
-		// 2. Opportunistic zero-dep `.br` + `.zst` sidecars via host `node:zlib` if present
-		if nodeBin != "" {
-			out, runErr := exec.Command(nodeBin, "-e", inlineNodeZlibHelper, p).Output()
-			if runErr == nil {
-				parts := strings.Split(strings.TrimSpace(string(out)), ",")
-				if len(parts) == 2 {
-					if parts[0] == "1" {
-						stats.BrotliCreated++
-					}
-					if parts[1] == "1" {
-						stats.ZstdCreated++
-					}
+	// 2. Single-spawn batched parallel `node:zlib` `.br` + `.zst` generation if `node` is present
+	if nodeBin, lookErr := exec.LookPath("node"); lookErr == nil && nodeBin != "" {
+		if payload, jErr := json.Marshal(eligiblePaths); jErr == nil {
+			cmd := exec.Command(nodeBin, "-e", batchNodeZlibHelper)
+			cmd.Stdin = bytes.NewReader(payload)
+			if out, runErr := cmd.Output(); runErr == nil {
+				var counts struct {
+					Br  int `json:"br"`
+					Zst int `json:"zst"`
+				}
+				if json.Unmarshal(out, &counts) == nil {
+					stats.BrotliCreated = counts.Br
+					stats.ZstdCreated = counts.Zst
 				}
 			}
 		}
-		return nil
-	})
-	return stats, err
+	}
+	return stats, nil
 }
