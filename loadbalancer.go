@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -20,12 +21,16 @@ type upstreamNode struct {
 }
 
 // UpstreamPool routes a path prefix across 1..N upstream HTTP servers using
-// round-robin or least-connections, with passive failover and active health probes.
+// round-robin or least-connections, with passive failover, active health probes,
+// and a high-concurrency pooled HTTP transport (avoiding Go's DefaultTransport
+// MaxIdleConnsPerHost=2 bottleneck).
 type UpstreamPool struct {
 	Prefix         string
 	Strategy       string // "round-robin" or "least-conn"
 	HealthPath     string
 	HealthInterval time.Duration
+	DebugHeaders   bool
+	transport      *http.Transport
 	nodes          []*upstreamNode
 	rrCounter      atomic.Uint64
 	stopCh         chan struct{}
@@ -33,7 +38,23 @@ type UpstreamPool struct {
 
 type retrySignalKey struct{}
 
-func NewUpstreamPool(prefix string, rawTargets []string, strategy, healthPath string, healthInterval time.Duration) (*UpstreamPool, error) {
+func newPooledUpstreamTransport() *http.Transport {
+	return &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   5 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          512,
+		MaxIdleConnsPerHost:   128,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+}
+
+func NewUpstreamPool(prefix string, rawTargets []string, strategy, healthPath string, healthInterval time.Duration, debugHeaders bool) (*UpstreamPool, error) {
 	if !strings.HasPrefix(prefix, "/") {
 		return nil, fmt.Errorf("proxy prefix %q must start with '/'", prefix)
 	}
@@ -45,11 +66,14 @@ func NewUpstreamPool(prefix string, rawTargets []string, strategy, healthPath st
 		return nil, fmt.Errorf("unsupported -lb-strategy %q (expected round-robin or least-conn)", strategy)
 	}
 
+	tr := newPooledUpstreamTransport()
 	pool := &UpstreamPool{
 		Prefix:         prefix,
 		Strategy:       strategy,
 		HealthPath:     strings.TrimSpace(healthPath),
 		HealthInterval: healthInterval,
+		DebugHeaders:   debugHeaders,
+		transport:      tr,
 		stopCh:         make(chan struct{}),
 	}
 
@@ -60,6 +84,7 @@ func NewUpstreamPool(prefix string, rawTargets []string, strategy, healthPath st
 		}
 		u, err := url.Parse(raw)
 		if err != nil || u.Scheme == "" || u.Host == "" {
+			tr.CloseIdleConnections()
 			return nil, fmt.Errorf("invalid proxy upstream %q", raw)
 		}
 		node := &upstreamNode{
@@ -69,14 +94,17 @@ func NewUpstreamPool(prefix string, rawTargets []string, strategy, healthPath st
 		node.alive.Store(true)
 
 		rp := httputil.NewSingleHostReverseProxy(u)
+		rp.Transport = tr
 		origDirector := rp.Director
 		rp.Director = func(req *http.Request) {
 			origDirector(req)
 			req.Header.Set("X-Forwarded-Host", req.Host)
 		}
-		rp.ModifyResponse = func(resp *http.Response) error {
-			resp.Header.Set("X-Upstream-Backend", node.label)
-			return nil
+		if debugHeaders {
+			rp.ModifyResponse = func(resp *http.Response) error {
+				resp.Header.Set("X-Upstream-Backend", node.label)
+				return nil
+			}
 		}
 		rp.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
 			node.alive.Store(false)
@@ -91,6 +119,7 @@ func NewUpstreamPool(prefix string, rawTargets []string, strategy, healthPath st
 	}
 
 	if len(pool.nodes) == 0 {
+		tr.CloseIdleConnections()
 		return nil, fmt.Errorf("proxy rule for %q has no upstream URLs", prefix)
 	}
 
@@ -106,10 +135,16 @@ func (p *UpstreamPool) Close() {
 	default:
 		close(p.stopCh)
 	}
+	if p.transport != nil {
+		p.transport.CloseIdleConnections()
+	}
 }
 
 func (p *UpstreamPool) healthLoop() {
-	client := &http.Client{Timeout: 2 * time.Second}
+	client := &http.Client{
+		Timeout:   2 * time.Second,
+		Transport: p.transport,
+	}
 	ticker := time.NewTicker(p.HealthInterval)
 	defer ticker.Stop()
 
@@ -153,7 +188,6 @@ func (p *UpstreamPool) pickNode(excluded map[*upstreamNode]bool) *upstreamNode {
 		return best
 	}
 
-	// Default: lock-free round-robin across healthy non-excluded nodes.
 	start := int(p.rrCounter.Add(1)-1) % total
 	for i := 0; i < total; i++ {
 		cand := p.nodes[(start+i)%total]
@@ -175,7 +209,6 @@ func (p *UpstreamPool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		node := p.pickNode(excluded)
 		if node == nil {
-			// If every node was tripped offline and we haven't tried all nodes yet, give one last direct attempt.
 			for _, cand := range p.nodes {
 				if !excluded[cand] {
 					node = cand
@@ -212,7 +245,7 @@ func (p *UpstreamPool) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	http.Error(w, "service unavailable: all upstream backends failed", http.StatusServiceUnavailable)
 }
 
-func ParseProxyPools(specs []string, strategy, healthPath string, healthInterval time.Duration) ([]*UpstreamPool, error) {
+func ParseProxyPools(specs []string, strategy, healthPath string, healthInterval time.Duration, debugHeaders bool) ([]*UpstreamPool, error) {
 	var pools []*UpstreamPool
 	for _, spec := range specs {
 		spec = strings.TrimSpace(spec)
@@ -225,7 +258,7 @@ func ParseProxyPools(specs []string, strategy, healthPath string, healthInterval
 		}
 		prefix := strings.TrimSpace(spec[:eq])
 		targets := strings.Split(spec[eq+1:], ",")
-		pool, err := NewUpstreamPool(prefix, targets, strategy, healthPath, healthInterval)
+		pool, err := NewUpstreamPool(prefix, targets, strategy, healthPath, healthInterval, debugHeaders)
 		if err != nil {
 			for _, existing := range pools {
 				existing.Close()

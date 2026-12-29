@@ -35,7 +35,7 @@ import (
 )
 
 const (
-	version           = "1.0.0"
+	version           = "1.0.1"
 	minGzipBytes      = 1024
 	maxRangeHeaderLen = 512
 	maxRangeSpecCount = 16
@@ -115,6 +115,7 @@ type Config struct {
 	EnvPrefix         string
 	EnvGlobal         string
 	Environ           []string
+	DebugHeaders      bool // Opt-in X-Upstream-Backend diagnostic header (off by default to avoid leaking internal IPs)
 }
 
 type ServerRuntime struct {
@@ -176,10 +177,14 @@ func isCompressibleExt(filePath string) bool {
 	return compressibleExts[strings.ToLower(filepath.Ext(filePath))]
 }
 
-func setSecurityHeaders(h http.Header, enableCORS bool) {
+func setSecurityHeaders(h http.Header, r *http.Request, enableCORS bool) {
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("X-Frame-Options", "SAMEORIGIN")
 	h.Set("Referrer-Policy", "strict-origin-when-cross-origin")
+	h.Set("Permissions-Policy", "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()")
+	if r != nil && r.TLS != nil {
+		h.Set("Strict-Transport-Security", "max-age=63072000; includeSubDomains")
+	}
 	if enableCORS {
 		h.Set("Access-Control-Allow-Origin", "*")
 		h.Set("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS")
@@ -245,8 +250,8 @@ func hasImmutablePrefix(cleanPath string, prefixes []string) bool {
 	return false
 }
 
-func writeNotFound(w http.ResponseWriter, enableCORS bool) {
-	setSecurityHeaders(w.Header(), enableCORS)
+func writeNotFound(w http.ResponseWriter, r *http.Request, enableCORS bool) {
+	setSecurityHeaders(w.Header(), r, enableCORS)
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusNotFound)
@@ -256,7 +261,7 @@ func writeNotFound(w http.ResponseWriter, enableCORS bool) {
 func renderDirectoryListing(w http.ResponseWriter, r *http.Request, dirReal, cleanPath string, enableCORS bool) {
 	entries, err := os.ReadDir(dirReal)
 	if err != nil {
-		writeNotFound(w, enableCORS)
+		writeNotFound(w, r, enableCORS)
 		return
 	}
 	sort.Slice(entries, func(i, j int) bool {
@@ -266,7 +271,7 @@ func renderDirectoryListing(w http.ResponseWriter, r *http.Request, dirReal, cle
 		return entries[i].Name() < entries[j].Name()
 	})
 
-	setSecurityHeaders(w.Header(), enableCORS)
+	setSecurityHeaders(w.Header(), r, enableCORS)
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
@@ -310,7 +315,7 @@ func renderDirectoryListing(w http.ResponseWriter, r *http.Request, dirReal, cle
 
 func serveStaticFile(w http.ResponseWriter, r *http.Request, filePath string, fi fs.FileInfo, cacheControl string, cfg Config) {
 	h := w.Header()
-	setSecurityHeaders(h, cfg.EnableCORS)
+	setSecurityHeaders(h, r, cfg.EnableCORS)
 	h.Set("Content-Type", mimeForPath(filePath))
 	if cacheControl != "" {
 		h.Set("Cache-Control", cacheControl)
@@ -358,7 +363,7 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, filePath string, fi
 		if gzipAccepted && fi.Size() >= minGzipBytes {
 			rawFile, err := os.Open(filePath)
 			if err != nil {
-				writeNotFound(w, cfg.EnableCORS)
+				writeNotFound(w, r, cfg.EnableCORS)
 				return
 			}
 			defer rawFile.Close()
@@ -388,7 +393,7 @@ func serveStaticFile(w http.ResponseWriter, r *http.Request, filePath string, fi
 
 	rawFile, err := os.Open(filePath)
 	if err != nil {
-		writeNotFound(w, cfg.EnableCORS)
+		writeNotFound(w, r, cfg.EnableCORS)
 		return
 	}
 	defer rawFile.Close()
@@ -414,7 +419,7 @@ func NewServerRuntime(cfg Config) (*ServerRuntime, error) {
 		return nil, err
 	}
 
-	pools, err := ParseProxyPools(cfg.ProxyRules, cfg.LBStrategy, cfg.LBHealthPath, cfg.LBHealthInterval)
+	pools, err := ParseProxyPools(cfg.ProxyRules, cfg.LBStrategy, cfg.LBHealthPath, cfg.LBHealthInterval, cfg.DebugHeaders)
 	if err != nil {
 		return nil, err
 	}
@@ -447,7 +452,7 @@ func NewServerRuntime(cfg Config) (*ServerRuntime, error) {
 	core := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		rawPath := r.URL.Path
 		if strings.ContainsRune(rawPath, '\x00') || strings.ContainsRune(rawPath, '\\') {
-			setSecurityHeaders(w.Header(), cfg.EnableCORS)
+			setSecurityHeaders(w.Header(), r, cfg.EnableCORS)
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
@@ -457,7 +462,7 @@ func NewServerRuntime(cfg Config) (*ServerRuntime, error) {
 			allowed, remaining, retryAfter := limiter.Allow(r)
 			limiter.WriteRateHeaders(w.Header(), remaining)
 			if !allowed {
-				setSecurityHeaders(w.Header(), cfg.EnableCORS)
+				setSecurityHeaders(w.Header(), r, cfg.EnableCORS)
 				w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
 				w.Header().Set("Cache-Control", "no-store")
 				setNote(w, "429-ratelimit")
@@ -473,7 +478,7 @@ func NewServerRuntime(cfg Config) (*ServerRuntime, error) {
 					if r.URL.RawQuery != "" && !strings.Contains(target, "?") {
 						target += "?" + r.URL.RawQuery
 					}
-					setSecurityHeaders(w.Header(), cfg.EnableCORS)
+					setSecurityHeaders(w.Header(), r, cfg.EnableCORS)
 					setNote(w, fmt.Sprintf("redirect:%d->%s", code, target))
 					http.Redirect(w, r, target, code)
 					return
@@ -493,13 +498,13 @@ func NewServerRuntime(cfg Config) (*ServerRuntime, error) {
 		}
 
 		if cfg.EnableCORS && r.Method == http.MethodOptions {
-			setSecurityHeaders(w.Header(), true)
+			setSecurityHeaders(w.Header(), r, true)
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			setSecurityHeaders(w.Header(), cfg.EnableCORS)
+			setSecurityHeaders(w.Header(), r, cfg.EnableCORS)
 			w.Header().Set("Allow", "GET, HEAD")
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
@@ -508,7 +513,7 @@ func NewServerRuntime(cfg Config) (*ServerRuntime, error) {
 		cleanPath := path.Clean("/" + rawPath)
 
 		if cleanPath == "/healthz" {
-			setSecurityHeaders(w.Header(), cfg.EnableCORS)
+			setSecurityHeaders(w.Header(), r, cfg.EnableCORS)
 			w.Header().Set("Cache-Control", "no-store")
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 			setNote(w, "healthz")
@@ -530,7 +535,7 @@ func NewServerRuntime(cfg Config) (*ServerRuntime, error) {
 		}
 
 		if cleanPath == "/api" || strings.HasPrefix(cleanPath, "/api/") {
-			writeNotFound(w, cfg.EnableCORS)
+			writeNotFound(w, r, cfg.EnableCORS)
 			return
 		}
 
@@ -539,7 +544,7 @@ func NewServerRuntime(cfg Config) (*ServerRuntime, error) {
 				serveStaticFile(w, r, fp, fi, "public, max-age=31536000, immutable", cfg)
 				return
 			}
-			writeNotFound(w, cfg.EnableCORS)
+			writeNotFound(w, r, cfg.EnableCORS)
 			return
 		}
 
@@ -562,7 +567,7 @@ func NewServerRuntime(cfg Config) (*ServerRuntime, error) {
 					if r.URL.RawQuery != "" {
 						target += "?" + r.URL.RawQuery
 					}
-					setSecurityHeaders(w.Header(), cfg.EnableCORS)
+					setSecurityHeaders(w.Header(), r, cfg.EnableCORS)
 					w.Header().Set("Location", target)
 					w.WriteHeader(http.StatusMovedPermanently)
 					return
@@ -592,7 +597,7 @@ func NewServerRuntime(cfg Config) (*ServerRuntime, error) {
 			}
 		}
 
-		writeNotFound(w, cfg.EnableCORS)
+		writeNotFound(w, r, cfg.EnableCORS)
 	})
 
 	var handler http.Handler = core
@@ -726,6 +731,7 @@ func main() {
 
 	envPrefixFlag := flag.String("env-prefix", "", "Comma-separated env var prefixes to inject in-memory into index.html & /__env.js (e.g. PUBLIC_)")
 	envGlobalFlag := flag.String("env-global", "__ENV__", "Window global variable name for runtime env injection (window.<name>)")
+	debugHeadersFlag := flag.Bool("debug-headers", false, "Emit diagnostic X-Upstream-Backend header on reverse-proxied responses (off by default)")
 
 	precompressFlag := flag.String("precompress", "", "Pre-compress eligible text assets (>= 1 KB) in directory and exit")
 	probeFlag := flag.String("probe", "", "Run HTTP healthcheck probe against URL (e.g. http://127.0.0.1:8080/healthz) and exit 0/1")
@@ -800,6 +806,7 @@ func main() {
 		TrustProxy:        *trustProxyFlag,
 		EnvPrefix:         *envPrefixFlag,
 		EnvGlobal:         *envGlobalFlag,
+		DebugHeaders:      *debugHeadersFlag,
 	}
 
 	rt, err := NewServerRuntime(cfg)

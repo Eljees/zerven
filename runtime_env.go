@@ -55,7 +55,7 @@ func buildInMemoryAsset(raw []byte, contentType, cacheCtrl string) *InMemoryAsse
 
 func (a *InMemoryAsset) ServeHTTP(w http.ResponseWriter, r *http.Request, enableCORS, enableComp bool) {
 	hdr := w.Header()
-	setSecurityHeaders(hdr, enableCORS)
+	setSecurityHeaders(hdr, r, enableCORS)
 	hdr.Set("Content-Type", a.ContentType)
 	hdr.Set("Cache-Control", a.CacheCtrl)
 	if enableComp {
