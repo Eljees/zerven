@@ -73,14 +73,14 @@ func TestInvalidConfigFile(t *testing.T) {
 		t.Fatalf("expected file error, got %v", err)
 	}
 	for _, input := range []string{
-		`{"rewirte":[]}`, `{"spa":"yes"}`, `{"lb-health-interval":"soon"}`,
+		`{"unknown-field":[]}`, `{"spa":"yes"}`, `{"lb-health-interval":"soon"}`,
 		`{"proxy":"single"}`, `{"environ":[]}`, `null`, `[]`, `{} {}`, `{} trailing`, `{`,
 	} {
 		if err := os.WriteFile(path, []byte(input), 0600); err != nil {
 			t.Fatal(err)
 		}
 		err := applyConfigFile(path, fs, &Config{})
-		if err == nil || (strings.Contains(input, "rewirte") && !strings.Contains(err.Error(), "rewirte")) {
+		if err == nil || (strings.Contains(input, "unknown-field") && !strings.Contains(err.Error(), "unknown-field")) {
 			t.Errorf("config %q: expected useful error, got %v", input, err)
 		}
 	}

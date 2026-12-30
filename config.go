@@ -39,7 +39,7 @@ func applyConfigFile(path string, flags *flag.FlagSet, cfg *Config) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	var file *fileConfig
 	dec := json.NewDecoder(f)
